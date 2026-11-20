@@ -5075,6 +5075,15 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
             list,
         )
     }
+
+    fn address_range_present(
+        &self,
+        account_id: Self::AccountRef,
+        key_scope: TransparentKeyScope,
+        range: core::ops::Range<NonHardenedChildIndex>,
+    ) -> Result<bool, Self::Error> {
+        wallet::transparent::address_range_present(self.conn.borrow(), account_id, key_scope, range)
+    }
 }
 
 #[cfg(feature = "orchard")]
@@ -5523,6 +5532,81 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    /// The store answers `AddressStore::address_range_present` from its `addresses` table, so
+    /// the backend's gap regeneration skips deriving a gap that is already stored. The trait's
+    /// default answers `false` for every range, so a `true` here is the override at work. The
+    /// impl is on the transactional handle, the one `store_decrypted_tx` and
+    /// `put_transparent_output` hand to the regeneration.
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn address_range_present_reads_the_stored_gap() {
+        use ::transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
+        use zcash_client_backend::data_api::{WalletWrite, testing::TestBuilder};
+        use zcash_keys::keys::{UnifiedAddressRequest, transparent::gap_limits::AddressStore as _};
+        use zcash_primitives::block::BlockHash;
+        use zip32::DiversifierIndex;
+
+        use crate::{error::SqliteClientError, testing::db::TestDbFactory};
+
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let account = st.test_account().unwrap().id();
+        let account_ref = crate::wallet::get_account_ref(st.wallet().conn(), account).unwrap();
+        let gap = st.wallet().db().gap_limits.external();
+        let idx = |i: u32| NonHardenedChildIndex::from_index(i).unwrap();
+        let present = |st: &mut zcash_client_backend::data_api::testing::TestState<
+            _,
+            crate::testing::db::TestDb,
+            _,
+        >,
+                       scope: TransparentKeyScope,
+                       range: core::ops::Range<NonHardenedChildIndex>|
+         -> bool {
+            st.wallet_mut()
+                .db_mut()
+                .transactionally::<_, _, SqliteClientError>(|wdb| {
+                    wdb.address_range_present(account_ref, scope, range)
+                })
+                .unwrap()
+        };
+        let external = TransparentKeyScope::EXTERNAL;
+
+        // Creating the account stored the external gap, so its whole range is present.
+        assert!(present(&mut st, external, idx(0)..idx(gap)));
+        // An empty range asks for nothing.
+        assert!(present(&mut st, external, idx(3)..idx(3)));
+        // Past the gap nothing is stored yet, so a range reaching one index beyond is not.
+        assert!(!present(&mut st, external, idx(0)..idx(gap + 1)));
+        assert!(!present(&mut st, external, idx(gap)..idx(gap + 1)));
+        // The internal scope's gap is stored too, and nothing beyond it.
+        let internal_gap = st.wallet().db().gap_limits.internal();
+        assert!(present(
+            &mut st,
+            TransparentKeyScope::INTERNAL,
+            idx(0)..idx(internal_gap)
+        ));
+        assert!(!present(
+            &mut st,
+            TransparentKeyScope::INTERNAL,
+            idx(0)..idx(internal_gap + 1)
+        ));
+
+        // Exposing the index just past the gap stores that address (and regenerates the gap
+        // above it), after which the widened range is present.
+        st.wallet_mut()
+            .db_mut()
+            .get_address_for_index(
+                account,
+                DiversifierIndex::from(gap),
+                UnifiedAddressRequest::ALLOW_ALL,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(present(&mut st, external, idx(0)..idx(gap + 1)));
     }
 
     #[test]
